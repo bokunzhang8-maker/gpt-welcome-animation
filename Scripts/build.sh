@@ -28,13 +28,18 @@ case "$arch" in arm64|x86_64) ;; *) printf 'Unsupported CPU: %s\n' "$arch" >&2; 
 /usr/bin/xcrun swiftc -O -target "$arch-apple-macosx14.0" \
   -module-cache-path "$build_tmp/module-cache" \
   "$repo_root/Sources/ColdLaunchGate.swift" \
+  "$repo_root/Sources/StartupReadiness.swift" \
+  "$repo_root/Sources/Artwork.swift" \
   "$repo_root/Sources/Motion.swift" \
+  "$repo_root/Sources/OverlayPlayback.swift" \
+  "$repo_root/Sources/PlaybackLog.swift" \
+  "$repo_root/Tests/MotionChecks.swift" \
   "$repo_root/Sources/main.swift" \
   -o "$bundle/Contents/MacOS/GPTWelcome"
 /bin/cp "$repo_root/Info.plist" "$bundle/Contents/Info.plist"
-/bin/cp "$repo_root/Resources/Welcome-Andrew.html" "$bundle/Contents/Resources/Welcome-Andrew.html"
+/bin/bash "$repo_root/Scripts/generate-icon.sh" "$bundle/Contents/Resources/AppIcon.icns" "$build_tmp"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
-/usr/bin/codesign --force --sign - --timestamp=none "$bundle"
+/usr/bin/codesign --force --deep --sign - --timestamp=none "$bundle"
 /usr/bin/codesign --verify --strict "$bundle"
 "$bundle/Contents/MacOS/GPTWelcome" --self-test
 mkdir -p "$(dirname "$out")"
