@@ -2,176 +2,24 @@ import AppKit
 import CoreGraphics
 import QuartzCore
 import ServiceManagement
-import OSLog
 
 let helperBundleID = "io.github.andrew-max365.gpt-welcome-animation"
-let lifecycleLog = Logger(subsystem: helperBundleID, category: "lifecycle")
-
-struct MotionAssets {
-    let letters: TracedPath
-    let bridge: TracedPath
-
-    static func load() -> MotionAssets? {
-        guard let url = Bundle.main.url(forResource: "Welcome-Andrew", withExtension: "html"),
-              let markup = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        func path(_ name: String) -> TracedPath? {
-            let pattern = "(?s)<path id=\"" + name + "\" d=\"([^\"]+)\""
-            guard let re = try? NSRegularExpression(pattern: pattern),
-                  let m = re.firstMatch(in: markup, range: NSRange(markup.startIndex..., in: markup)),
-                  let r = Range(m.range(at: 1), in: markup) else { return nil }
-            return TracedPath.parse(String(markup[r]))
-        }
-        guard let letters = path("letterGeometry"), let bridge = path("bridgeGeometry") else { return nil }
-        return MotionAssets(letters: letters, bridge: bridge)
-    }
-}
-
-@MainActor
-final class OverlayPlayback: NSObject {
-    let pid: pid_t
-    private(set) var windowID: CGWindowID
-    let panel: OverlayPanel
-    let motion: MotionView
-    private let report: (String) -> Void
-    private var onFinish: (() -> Void)?
-    private var display: CADisplayLink?
-    private var watchdog: Timer?
-    private var startTime: CFTimeInterval = 0
-    private var clock = PlaybackClock()
-    private var focusLostAt: CFTimeInterval?
-    private var windowLostAt: CFTimeInterval?
-    private var portalReported = false
-    private var closed = false
-
-    init(pid: pid_t, target: TargetWindow, assets: MotionAssets, report: @escaping (String) -> Void, onFinish: @escaping () -> Void) {
-        self.pid = pid
-        windowID = target.id
-        self.report = report
-        self.onFinish = onFinish
-        panel = OverlayPanel(contentRect: target.rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.level = .floating
-        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
-        motion = MotionView(frame: NSRect(origin: .zero, size: target.rect.size), letters: assets.letters, bridge: assets.bridge)
-        panel.contentView = motion
-        super.init()
-    }
-
-    func start() {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { stop("not-frontmost"); return }
-        startTime = CACurrentMediaTime()
-        panel.orderFrontRegardless()
-        panel.displayIfNeeded()
-        guard !closed else { return }
-        // Use the actual display refresh clock, not a free-running animation timer.
-        let link = panel.displayLink(target: self, selector: #selector(frame(_:)))
-        let rate = Float(max(1, min(60, panel.screen?.maximumFramesPerSecond ?? 60)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
-        link.add(to: .main, forMode: .common)
-        display = link
-        let timer = Timer(timeInterval: 0.085, target: self, selector: #selector(checkWindow(_:)), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        watchdog = timer
-        report("OVERLAY_STARTED pid=\(pid) window=\(windowID) size=\(Int(panel.frame.width))x\(Int(panel.frame.height))")
-    }
-
-    @objc private func frame(_ link: CADisplayLink) {
-        guard focusLostAt == nil, windowLostAt == nil, panel.isVisible else { clock.pause(); return }
-        let elapsed = clock.tick(at: CACurrentMediaTime())
-        if elapsed >= Double(MotionTiming.portalStart), !portalReported {
-            portalReported = true
-            report("PORTAL_OPEN frontmost=\(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)")
-        }
-        if elapsed >= Double(MotionTiming.finish) { stop("animation-complete"); return }
-        motion.t = CGFloat(elapsed)
-        motion.needsDisplay = true
-    }
-
-    @objc private func checkWindow(_ timer: Timer) {
-        refreshTarget()
-    }
-
-    func refreshTarget() {
-        guard !closed else { return }
-        let now = CACurrentMediaTime()
-        if now - startTime > 22 { stop("animation-timeout"); return }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            if focusLostAt == nil {
-                focusLostAt = now
-                clock.pause()
-                panel.orderOut(nil)
-                report("OVERLAY_PAUSED reason=focus-change elapsed=\(String(format: "%.2f", clock.elapsed))")
-            }
-            if let lost = focusLostAt, now - lost > 0.85 { stop("target-no-longer-frontmost") }
-            return
-        }
-        if focusLostAt != nil { focusLostAt = nil; clock.pause(); report("OVERLAY_RESUMED reason=focus-returned") }
-
-        // Electron-style startup windows can be destroyed and replaced while the
-        // app PID remains unchanged. Follow the frontmost eligible GPT window.
-        guard let target = targetWindow(pid: pid) else {
-            if windowLostAt == nil {
-                windowLostAt = now
-                clock.pause()
-                report("OVERLAY_PAUSED reason=window-rebuilding elapsed=\(String(format: "%.2f", clock.elapsed))")
-            }
-            if let lost = windowLostAt {
-                // Keep a very brief same-app gap visually covered; don't cover a
-                // different application or a minimized window indefinitely.
-                if now - lost > 0.55, panel.isVisible { panel.orderOut(nil) }
-                if now - lost > 2.5 { stop("target-no-longer-visible") }
-            }
-            return
-        }
-        if windowLostAt != nil { windowLostAt = nil; clock.pause(); report("OVERLAY_RESUMED reason=window-returned") }
-        if target.id != windowID {
-            report("WINDOW_REBOUND old=\(windowID) new=\(target.id)")
-            windowID = target.id
-        }
-        if target.rect != panel.frame {
-            panel.setFrame(target.rect, display: false)
-            motion.needsDisplay = true
-        }
-        if !panel.isVisible {
-            clock.pause()
-            panel.orderFrontRegardless()
-            motion.needsDisplay = true
-        }
-    }
-
-    func stop(_ reason: String) {
-        guard !closed else { return }
-        closed = true
-        display?.invalidate(); display = nil
-        watchdog?.invalidate(); watchdog = nil
-        panel.orderOut(nil); panel.close()
-        report("OVERLAY_CLOSED reason=\(reason) elapsed=\(String(format: "%.2f", clock.elapsed))")
-        let finish = onFinish; onFinish = nil; finish?()
-    }
-}
 
 @MainActor
 final class LaunchMonitor: NSObject {
     let targetBundleID: String
     let report: (String) -> Void
-    private let assets: MotionAssets
     private let workspace = NSWorkspace.shared
     private let startTime = CACurrentMediaTime()
     private let loginGrace: CFTimeInterval
     private let enabled: () -> Bool
     private var gate: ColdLaunchGate
-    private var candidate: (pid: pid_t, started: CFTimeInterval)?
+    private var candidate: (pid: pid_t, started: CFTimeInterval, launchDate: Date?)?
     private var windowWait: Timer?
     private var playback: OverlayPlayback?
 
-    init(targetBundleID: String = gptBundleID, assets: MotionAssets, loginGrace: CFTimeInterval = 4, enabled: @escaping () -> Bool = { true }, report: @escaping (String) -> Void = { _ in }) {
+    init(targetBundleID: String = gptBundleID, loginGrace: CFTimeInterval = 4, enabled: @escaping () -> Bool = { true }, report: @escaping (String) -> Void = { _ in }) {
         self.targetBundleID = targetBundleID
-        self.assets = assets
         self.loginGrace = loginGrace
         self.enabled = enabled
         self.report = report
@@ -199,7 +47,7 @@ final class LaunchMonitor: NSObject {
         let front = workspace.frontmostApplication?.processIdentifier == pid
         if gate.launched(pid, at: now, foreground: front, suppress: shouldSuppress(now)) {
             report("COLD_LAUNCH pid=\(pid) event=didLaunch")
-            requestPlayback(pid: pid)
+            requestPlayback(pid: pid, launchDate: targetBundleID == gptBundleID ? (app.launchDate ?? Date()) : nil)
         } else { report("LAUNCH_OBSERVED pid=\(pid) foreground=\(front)") }
     }
 
@@ -216,7 +64,7 @@ final class LaunchMonitor: NSObject {
         let recent = app.launchDate.map { Date().timeIntervalSince($0) < 6 } ?? false
         if gate.activated(pid, at: now, recentLaunch: recent, suppress: shouldSuppress(now)) {
             report("COLD_LAUNCH pid=\(pid) event=didActivate")
-            requestPlayback(pid: pid)
+            requestPlayback(pid: pid, launchDate: targetBundleID == gptBundleID ? (app.launchDate ?? Date()) : nil)
         } else { report("WARM_ACTIVATION_IGNORED pid=\(pid)") }
     }
 
@@ -234,10 +82,10 @@ final class LaunchMonitor: NSObject {
         playback?.stop("session-inactive")
     }
 
-    func requestPlayback(pid: pid_t) {
+    func requestPlayback(pid: pid_t, launchDate: Date? = nil) {
         guard playback == nil, candidate?.pid != pid else { return }
         cancelWaiting()
-        candidate = (pid, CACurrentMediaTime())
+        candidate = (pid, CACurrentMediaTime(), launchDate)
         let timer = Timer(timeInterval: 0.035, target: self, selector: #selector(pollWindowTick(_:)), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)
         windowWait = timer
@@ -256,7 +104,8 @@ final class LaunchMonitor: NSObject {
         }
         guard let target = targetWindow(pid: next.pid) else { return }
         cancelWaiting()
-        let player = OverlayPlayback(pid: next.pid, target: target, assets: assets, report: report) { [weak self] in self?.playback = nil }
+        let readiness = next.launchDate.map { StartupReadiness(pid: next.pid, launchedAt: $0) }
+        let player = OverlayPlayback(pid: next.pid, frame: target.rect, windowID: target.id, readiness: readiness, preview: false, report: report) { [weak self] in self?.playback = nil }
         playback = player
         player.start()
     }
@@ -285,20 +134,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var monitor: LaunchMonitor?
     private let args = CommandLine.arguments
     private var dialogOpen = false
-    private func makeMonitor(_ assets: MotionAssets) -> LaunchMonitor {
+    private var statusItem: NSStatusItem?
+    private var previewPlayback: OverlayPlayback?
+    private func makeMonitor() -> LaunchMonitor {
         let verbose = args.contains("--verbose")
-        return LaunchMonitor(assets: assets, loginGrace: 4, enabled: { SMAppService.mainApp.status == .enabled }, report: { message in
-            // A handful of lifecycle messages per launch, managed by macOS; no local log file or screen data.
-            lifecycleLog.info("\(message, privacy: .public)")
-            if verbose { print(message); fflush(stdout) }
+        return LaunchMonitor(loginGrace: 4, enabled: { SMAppService.mainApp.status == .enabled }, report: { message in
+            PlaybackLog.record(message, verbose: verbose)
         })
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        guard let assets = MotionAssets.load() else { print("MOTION_ASSETS_INVALID"); NSApp.terminate(nil); return }
+        installStatusItem()
+        _ = Blossom.shared
         #if INTEGRATION_TESTS
         if let i = args.firstIndex(of: "--test-listen"), i + 1 < args.count {
-            monitor = LaunchMonitor(targetBundleID: args[i + 1], assets: assets, loginGrace: 0, report: { print($0); fflush(stdout) })
+            monitor = LaunchMonitor(targetBundleID: args[i + 1], loginGrace: 0, report: { print($0); fflush(stdout) })
             return
         }
         #endif
@@ -309,20 +159,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if SMAppService.mainApp.status == .enabled || (args.contains("--enable") && SMAppService.mainApp.status == .requiresApproval) {
             // The currently running ChatGPT is already in the snapshot, so installation
             // itself never triggers the animation.
-            monitor = makeMonitor(assets)
+            monitor = makeMonitor()
             print("LOGIN_ITEM=\(serviceState())"); fflush(stdout)
             return
         }
-        showControl(assets: assets)
+        showControl()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard let assets = MotionAssets.load() else { return false }
-        showControl(assets: assets)
+        showControl()
         return false
     }
 
-    private func showControl(assets: MotionAssets) {
+    @objc private func showControl() {
         guard !dialogOpen else { return }
         dialogOpen = true
         defer { dialogOpen = false }
@@ -339,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let choice = alert.runModal()
             if choice == .alertFirstButtonReturn {
                 if pending { SMAppService.openSystemSettingsLoginItems() }
-                else { if monitor == nil { monitor = makeMonitor(assets) }; preview() }
+                else { if monitor == nil { monitor = makeMonitor() }; preview() }
             } else if choice == .alertSecondButtonReturn { disable() }
         } else {
             alert.informativeText = "开启后，只有 ChatGPT 前台冷启动才显示动画。不会修改官方应用，也不会读取屏幕内容。"
@@ -348,20 +197,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if alert.runModal() == .alertFirstButtonReturn {
                 do {
                     try SMAppService.mainApp.register()
-                    monitor = makeMonitor(assets)
+                    monitor = makeMonitor()
                     if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
                 } catch { showError(error.localizedDescription); NSApp.terminate(nil) }
             } else { NSApp.terminate(nil) }
         }
     }
 
-    private func preview() {
-        guard let target = NSRunningApplication.runningApplications(withBundleIdentifier: gptBundleID).first(where: { !$0.isTerminated }) else {
-            showError("请先打开 ChatGPT 再预览。"); return
+    private func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "GPT Welcome")
+            button.toolTip = "GPT Welcome"
         }
-        _ = target.activate(options: [])
-        let pid = target.processIdentifier
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in self?.monitor?.requestPlayback(pid: pid) }
+        let menu = NSMenu()
+        for (title, action) in [("预览开启动画", #selector(preview)), ("状态与登录项…", #selector(showControl))] {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            entry.target = self
+            menu.addItem(entry)
+        }
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func preview() {
+        previewPlayback?.stop("preview-replaced")
+        let front = NSWorkspace.shared.frontmostApplication
+        let pid = front?.bundleIdentifier == gptBundleID ? front?.processIdentifier : nil
+        let target = pid.flatMap { targetWindow(pid: $0) }
+        let frame: NSRect
+        if let target {
+            frame = target.rect
+        } else {
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                    ?? NSScreen.main ?? NSScreen.screens.first else { return }
+            let visible = screen.visibleFrame
+            let width = min(1100, visible.width - 32)
+            let height = min(720, visible.height - 32)
+            frame = NSRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height)
+        }
+        let player = OverlayPlayback(pid: target == nil ? nil : pid, frame: frame, windowID: target?.id,
+                                     readiness: nil, preview: true, report: { PlaybackLog.record($0) }) { [weak self] in
+            self?.previewPlayback = nil
+        }
+        previewPlayback = player
+        player.start()
     }
 
     private func disable() {
@@ -376,15 +256,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert(); alert.alertStyle = .warning; alert.messageText = "GPT Welcome"; alert.informativeText = message; alert.runModal()
     }
 
-    func applicationWillTerminate(_ n: Notification) { monitor?.stop() }
+    func applicationWillTerminate(_ n: Notification) {
+        previewPlayback?.stop("helper-terminated")
+        monitor?.stop()
+    }
 }
 
 let args = CommandLine.arguments
 if args.contains("--self-test") {
-    let passed = runGateTests()
-    let assetsValid = MotionAssets.load().map { $0.letters.length > 1000 && $0.bridge.length > 100 } ?? false
-    print("MOTION_ASSETS=\(assetsValid ? "PASS" : "FAIL")")
-    exit(passed && assetsValid ? 0 : 1)
+    let gateOK = runGateTests()
+    let motionOK = runMotionTests()
+    exit(gateOK && motionOK ? 0 : 1)
 }
 if args.contains("--status") {
     let other = NSRunningApplication.runningApplications(withBundleIdentifier: helperBundleID).filter { !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
